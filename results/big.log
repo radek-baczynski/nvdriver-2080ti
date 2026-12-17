@@ -1,0 +1,6 @@
+SCAN gpu=0 mb=256 num=82 rounds=48 pad=0 free=21438
+progress 12/48 bad=0
+progress 24/48 bad=0
+progress 36/48 bad=0
+progress 48/48 bad=0
+END bad_words=0 bad_chunks=0 mask=00000000

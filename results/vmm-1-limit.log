@@ -1,0 +1,2 @@
+gpu=1 pressure=1 gran=2097152 bytes=100663296 descriptors=2 blocks=1
+FAIL block=0 cuMemSetAccess=401 local_only=0

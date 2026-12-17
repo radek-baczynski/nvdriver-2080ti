@@ -1,0 +1,14 @@
+gpu=0 pressure=0 gran=2097152 bytes=2097152 descriptors=2 blocks=4
+PASS 8 MiB verified
+gpu=1 pressure=0 gran=2097152 bytes=2097152 descriptors=2 blocks=4
+PASS 8 MiB verified
+gpu=2 pressure=0 gran=2097152 bytes=2097152 descriptors=1 blocks=4
+PASS 8 MiB verified
+gpu=0 pressure=1 gran=2097152 bytes=2097152 descriptors=2 blocks=4
+FAIL block=0 cuMemSetAccess=401 local_only=0
+exit 3
+gpu=1 pressure=1 gran=2097152 bytes=2097152 descriptors=2 blocks=4
+FAIL block=0 cuMemSetAccess=401 local_only=0
+exit 3
+gpu=2 pressure=1 gran=2097152 bytes=2097152 descriptors=1 blocks=4
+PASS 8 MiB verified

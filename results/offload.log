@@ -1,0 +1,7 @@
+0.01.842.169 I print_info: model params          = 23.97 B
+0.03.302.695 I load_tensors: offloaded 41/41 layers to GPU
+0.03.302.701 I load_tensors:   CPU_Mapped model buffer size =   205.08 MiB
+0.03.302.702 I load_tensors:        CUDA0 model buffer size =  6398.33 MiB
+0.03.302.702 I load_tensors:        CUDA1 model buffer size =  6631.67 MiB
+0.03.302.703 I load_tensors:        CUDA2 model buffer size =  3202.83 MiB
+clean container; no LD_PRELOAD or pool adapter

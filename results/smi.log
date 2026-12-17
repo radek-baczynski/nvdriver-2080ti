@@ -1,0 +1,4 @@
+index, name, memory.total [MiB], memory.free [MiB], driver_version
+0, NVIDIA GeForce RTX 2080 Ti, 22016 MiB, 21595 MiB, 580.196.07
+1, NVIDIA GeForce RTX 2080 Ti, 22528 MiB, 22097 MiB, 580.196.07
+2, NVIDIA GeForce RTX 3060, 12288 MiB, 11904 MiB, 580.196.07

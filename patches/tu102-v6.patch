@@ -1,0 +1,124 @@
+--- a/src/nvidia/kernel/gsp_route.rs
++++ b/src/nvidia/kernel/gsp_route.rs
+@@ -12188,6 +12188,9 @@
+     }
+     let end = vram_off.checked_add(len)?;
+     if let Some(g) = ga10x::get(owner) {
++        if unsafe { nv_rs_ga10x_route_trace() } {
++            hw_note64(b"TU102 peer owner/off/len/window\0", u64::from(owner), vram_off, len, g.mem.bar1_mapped);
++        }
+         if end > g.mem.bar1_mapped {
+             return None;
+         }
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -857,15 +857,23 @@
+         if !p2p_transport_allowed(local_gpu, remote_gpu) {
+             return None;
+         }
++        let ptr = RMAPI_NODE_PTR;
++        if ptr.is_null() {
++            return None;
++        }
++        let gpus = &(&*ptr).gpus;
++        // A mailbox peer ID was not sufficient for correct TU102 reads.
++        // Reject non-identity mappings before using even a cached PCIe ID.
++        if [local_gpu, remote_gpu].iter().all(|&id| {
++            gpus.facts(id).is_some_and(|f| f.pci_device_id >> 16 == 0x1e04
++                && f.bars.is_some_and(|b| b.bar1_size == 256 << 20))
++        }) && nvlink_link_count(local_gpu, remote_gpu) == 0 {
++            return None;
++        }
+         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+         if let Some(peer_id) = engines.peer_id_for(local_gpu, remote_gpu) {
+             return Some(peer_id);
+         }
+-        let ptr = RMAPI_NODE_PTR;
+-        if ptr.is_null() {
+-            return None;
+-        }
+-        let gpus = &(&*ptr).gpus;
+         let bar0_a = gpus.bar0_phys(local_gpu)?;
+         let bar1_a = gpus.bar1_phys(local_gpu)?;
+         let bar0_b = gpus.bar0_phys(remote_gpu)?;
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -9698,11 +9698,13 @@
+         let Some(device) = self.device_above(object) else {
+             return status::INVALID_OBJECT_PARENT;
+         };
+-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
++        let (region, turing_plus, small_tu102) = match self.gpus.facts_mut(device.gpu_id) {
+             Some(facts) if facts.boot0 != 0 => {
+-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
+-            }
+-            _ => (None, false),
++                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160,
++                    facts.pci_device_id >> 16 == 0x1e04
++                        && facts.bars.is_some_and(|b| b.bar1_size == 256 << 20))
++            }
++            _ => (None, false, false),
+         };
+         let Some(region) = region else {
+             // No memory manager heap for this GPU (the first open has not built one).
+@@ -9715,14 +9717,35 @@
+         copy_block(&mut reply, &params[..memory::PARAMS]);
+         let compr_req = (get(params, 24) >> 12) & 3;
+         let gpu_id = device.gpu_id;
+-        let (granted, skip_vram_scrub) = match grant_client_video(
+-            &mut self.classes.memory,
+-            self.engine,
+-            gpu_id,
+-            &mut reply,
+-            &region,
+-            turing_plus,
+-        ) {
++        // Lab: prefer the identity aperture for small CUDA chunks. Do not truncate
++        // the heap or override explicit physical addresses or requested ranges.
++        let req = memory::Params::read(&reply);
++        let mut preferred = region;
++        if small_tu102 && req.flags & (memory::FLAG_FIXED | memory::FLAG_USE_BEGIN_END) == 0
++            && req.size >= 1 << 20
++        {
++            // Reserve the PR 1367 mailbox at the top of the aperture.
++            let last = (256u64 << 20) - (512 << 10) - 1;
++            // CUDA 580 requests a 106.25 MiB context allocation on these boards.
++            // Leave room for a 96 MiB peer buffer and smaller runtime allocations.
++            if req.size > 96 << 20 && region.last >= 256 << 20 {
++                preferred.base = region.base.max(256 << 20);
++            } else if region.base <= last {
++                preferred.last = region.last.min(last);
++            }
++        }
++        let mut grant = grant_client_video(
++            &mut self.classes.memory, self.engine, gpu_id, &mut reply, &preferred, turing_plus,
++        );
++        if preferred != region
++            && matches!(grant, Err(status::NO_MEMORY) | Err(status::INSUFFICIENT_RESOURCES))
++        {
++            copy_block(&mut reply, &params[..memory::PARAMS]);
++            grant = grant_client_video(
++                &mut self.classes.memory, self.engine, gpu_id, &mut reply, &region, turing_plus,
++            );
++        }
++        let (granted, skip_vram_scrub) = match grant {
+             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
+             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
+             Err(st) => return st,
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -3609,6 +3609,14 @@
+                     offset,
+                     length,
+                     |cur, seg_phys, seg_len| {
++                        // Lab only: correlate a CUDA allocation with each actual backing segment.
++                        #[cfg(not(nv_rs_edu_guest))]
++                        if !is_peer_vram && mem_gpu_id == 0x100 && length >= PAGE_2M {
++                            crate::gsp_route::hw_note64(
++                                b"LABMAP gpu/va/phys/len\0",
++                                u64::from(mem_gpu_id), base + cur, seg_phys, seg_len,
++                            );
++                        }
+                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
+                         // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+                         #[cfg(not(nv_rs_edu_guest))]

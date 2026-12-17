@@ -1,0 +1,2 @@
+SCAN gpu=2 mb=64 num=1 rounds=300 pad=0 free=11799
+END bad_words=0 bad_chunks=0 mask=00000000

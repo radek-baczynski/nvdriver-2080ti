@@ -1,0 +1,335 @@
+--- a/src/nvidia/kernel/gsp_route.rs
++++ b/src/nvidia/kernel/gsp_route.rs
+@@ -3971,13 +3971,15 @@
+     if params.len() < 4 + count * 8 {
+         return Ok(());
+     }
++    let bank9_filter = gpu_id == 0x100 && node.gpus.facts(gpu_id).is_some_and(|f|
++        f.pci_device_id >> 16 == 0x1e04 && f.bars.is_some_and(|b| b.bar1_size == 256<<20));
+     let mut needs_ram = false;
+     let mut needs_total = false;
+     let mut needs_free = false;
+     let mut needs_largest_free = false;
+     for i in 0..count {
+         match rd(params, 4 + i * 8) {
+-            0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
++            0x07 | 0x08 if bank9_filter || g.mem.vram_limit_bytes != 0 => needs_ram = true,
+             0x09 => needs_total = true,
+             0x12 => needs_largest_free = true,
+             0x16 => needs_free = true,
+@@ -4016,10 +4018,10 @@
+     };
+     nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
+         params,
+-        g.mem.vram_limit_bytes,
+-        total.max(pma_total),
+-        free,
+-        largest_free,
++        if bank9_filter {22016u64 << 20} else {g.mem.vram_limit_bytes},
++        if bank9_filter {nv_rs_core::rmapi::memory::c15_capacity(total)} else {total.max(pma_total)},
++        if bank9_filter {nv_rs_core::rmapi::memory::c15_capacity(free)} else {free},
++        if bank9_filter {nv_rs_core::rmapi::memory::c15_capacity(largest_free)} else {largest_free},
+     );
+     Ok(())
+ }
+@@ -6828,7 +6830,17 @@
+             bytes,
+             scatter_id: 0,
+             ..
+-        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
++        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
++            let Some(obj) = node.classes.memory.find(client, userd_h) else {
++                return Ok(ST_INVALID_ARGUMENT);
++            };
++            if nv_rs_core::rmapi::memory::c15_object(&obj) {
++                let Some((pa,0x200..)) = node.classes.memory.video_phys_at(&obj, userd_off) else {
++                    return Ok(ST_INVALID_ARGUMENT);
++                };
++                pa
++            } else {offset + userd_off}
++        },
+         other => {
+             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
+             let (kind, bytes, scatter) = match other {
+@@ -6919,7 +6931,6 @@
+                         }
+                     }
+                     nv_rs_core::rmapi::memory::Backing::Video {
+-                        offset,
+                         bytes,
+                         scatter_id,
+                         ..
+@@ -6927,8 +6938,10 @@
+                         if scatter_id != 0 || m.gpu != g.gpu_id {
+                             return Ok(ST_INVALID_ARGUMENT);
+                         }
+-                        if let Some(pa) = offset.checked_add(ctx_off) {
+-                            let avail = bytes - ctx_off;
++                        if let Some((pa,avail)) = node.classes.memory.video_phys_at(&m,ctx_off) {
++                            if nv_rs_core::rmapi::memory::c15_object(&m) && ctx_limit_bytes > avail {
++                                return Ok(ST_INVALID_ARGUMENT);
++                            }
+                             err_pa = pa;
+                             err_size = if ctx_limit_bytes != 0 {
+                                 ctx_limit_bytes.min(avail)
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -1573,6 +1573,7 @@
+                 .classes
+                 .memory
+                 .find(client, handle)
++                .filter(|o| !nv_rs_core::rmapi::memory::c15_object(o))
+                 .map(|o| o.backing),
+             Some(nv_rs_core::rmapi::memory::Backing::Video { scatter_id: 0, .. })
+         )
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -3609,14 +3609,6 @@
+                     offset,
+                     length,
+                     |cur, seg_phys, seg_len| {
+-                        // Lab only: correlate a CUDA allocation with each actual backing segment.
+-                        #[cfg(not(nv_rs_edu_guest))]
+-                        if !is_peer_vram && mem_gpu_id == 0x100 && length >= PAGE_2M {
+-                            crate::gsp_route::hw_note64(
+-                                b"LABMAP gpu/va/phys/len\0",
+-                                u64::from(mem_gpu_id), base + cur, seg_phys, seg_len,
+-                            );
+-                        }
+                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
+                         // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+                         #[cfg(not(nv_rs_edu_guest))]
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -4214,6 +4214,11 @@
+     };
+     match stats {
+         Ok((used, heap_stats)) => {
++            let bank9_filter = gpu_id == 0x100 && gpu.pci_device_id >> 16 == 0x1e04 && bars.bar1_size == 256<<20;
++            let (usable_vram,explicit_heap,used,heap_stats) = if bank9_filter {
++                (memory::c15_capacity(usable_vram),explicit_heap.map(memory::c15_capacity),
++                 memory::c15_capacity(used),heap_stats.map(|(b,s,l)|(b,memory::c15_capacity(s),l)))
++            } else {(usable_vram,explicit_heap,used,heap_stats)};
+             let bar1_stats = os.bar1_aperture_stats(gpu_id);
+             if method_id == CMD_FB_INFO_V1 {
+                 fb_info_v1_with_stats(
+@@ -9720,6 +9725,23 @@
+         // Lab: prefer the identity aperture for small CUDA chunks. Do not truncate
+         // the heap or override explicit physical addresses or requested ranges.
+         let req = memory::Params::read(&reply);
++        let bank9_filter = gpu_id == 0x100 && small_tu102;
++        let logical_size = if bank9_filter {
++            // Reserve a single owned span. Do not silently grant an unfiltered
++            // allocation when the caller requires a fixed or contiguous layout.
++            if req.kind != 0 || req.attr & (3<<27) == (2<<27)
++                || req.flags & (memory::FLAG_FIXED | memory::FLAG_USE_BEGIN_END) != 0
++                || req.size == 0 || req.size > (22016u64<<20)
++            { return status::NOT_SUPPORTED; }
++            let unit = if req.size >= memory::PAGE_2M {memory::PAGE_2M} else {memory::PAGE_64K};
++            let size = req.size.div_ceil(unit)*unit;
++            let mut phys = req;
++            phys.size = memory::c15_reserve(size);
++            phys.attr = (phys.attr & !(3 << 27)) | (2 << 27);
++            phys.attr = (phys.attr & !(3 << 23)) | (2 << 23);
++            phys.write(&mut reply);
++            size
++        } else {0};
+         let mut preferred = region;
+         if small_tu102 && req.flags & (memory::FLAG_FIXED | memory::FLAG_USE_BEGIN_END) == 0
+             && req.size >= 1 << 20
+@@ -9727,8 +9749,13 @@
+             // Reserve the PR 1367 mailbox at the top of the aperture.
+             let last = (256u64 << 20) - (512 << 10) - 1;
+             // CUDA 580 requests a 106.25 MiB context allocation on these boards.
+-            // Leave room for a 96 MiB peer buffer and smaller runtime allocations.
+-            if req.size > 96 << 20 && region.last >= 256 << 20 {
++            // Keep small user buffers eligible for P2P after CUDA context creation.
++            // Save low BAR1 for peer-capable buffers by preferring high memory for
++            // small reservations after the device queues and before the large context buffers.
++            let boot_pool = bank9_filter && req.size <= memory::PAGE_2M
++                && self.classes.memory.video_allocated_bytes(gpu_id).is_ok_and(|v| (32 << 20..96 << 20).contains(&v));
++            let above = bank9_filter && (boot_pool || !req.size.is_multiple_of(memory::PAGE_2M));
++            if (req.size > 96 << 20 || above) && region.last >= 256 << 20 {
+                 preferred.base = region.base.max(256 << 20);
+             } else if region.base <= last {
+                 preferred.last = region.last.min(last);
+@@ -9740,7 +9767,8 @@
+         if preferred != region
+             && matches!(grant, Err(status::NO_MEMORY) | Err(status::INSUFFICIENT_RESOURCES))
+         {
+-            copy_block(&mut reply, &params[..memory::PARAMS]);
++            // video_alloc_for_arch only commits its reply on success.
++            if !bank9_filter { copy_block(&mut reply, &params[..memory::PARAMS]); }
+             grant = grant_client_video(
+                 &mut self.classes.memory, self.engine, gpu_id, &mut reply, &region, turing_plus,
+             );
+@@ -9750,6 +9778,12 @@
+             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
+             Err(st) => return st,
+         };
++        if bank9_filter && (granted.scatter_id != 0 || granted.size != memory::c15_reserve(logical_size)
++            || granted.offset & (memory::PAGE_64K-1) != 0
++            || granted.offset.saturating_add(granted.size) > (22u64<<30)) {
++            self.classes.memory.free_scatter_id(granted.scatter_id);
++            return status::NO_MEMORY;
++        }
+         let mut pte_kind = granted.pte_kind;
+         let scrub_res = if skip_vram_scrub {
+             // Clean grant: the frames finished scrubbing before they were handed out.
+@@ -9812,11 +9846,11 @@
+                 client: object.client,
+                 handle: object.handle,
+                 gpu: device.gpu_id,
+-                size: granted.size,
++                size: if bank9_filter {logical_size} else {granted.size},
+                 backing: Backing::Video {
+                     offset: granted.offset,
+                     bytes: granted.size,
+-                    page: granted.page,
++                    page: if bank9_filter { memory::PAGE_4K } else { granted.page },
+                     pte_kind,
+                     scatter_id: granted.scatter_id,
+                 },
+@@ -9826,6 +9860,13 @@
+             },
+         );
+         if rc == status::OK {
++            if bank9_filter {
++                let mut out = memory::Params::read(&reply);
++                out.size = logical_size;
++                out.limit = logical_size - 1;
++                out.attr = (out.attr & !(3 << 27)) | (1 << 27);
++                out.write(&mut reply);
++            }
+             copy_block(&mut params[..memory::PARAMS], &reply);
+         } else {
+             self.classes.memory.free_scatter_id(granted.scatter_id);
+--- a/src/nvidia/src/rmapi/memory.rs
++++ b/src/nvidia/src/rmapi/memory.rs
+@@ -879,10 +879,77 @@
+     Ok(())
+ }
+ 
++// TU102 22 GiB at 01:00.0 only. Exclude C1/bank 9 at 4 KiB granularity.
++// Each 11 * 64 KiB group has two affected blocks. Each loses two pages.
++// Pairs (block index, transformed partition key) sorted by block index.
++const C15_BAD: [[(u8,u8);2];16] = [
++    [(1,14),(9,28)],[(0,10),(10,0)],[(3,1),(7,19)],[(4,5),(5,15)],
++    [(2,8),(8,2)],[(0,4),(9,6)],[(2,7),(7,13)],[(4,11),(6,9)],
++    [(1,3),(9,17)],[(0,31),(10,21)],[(3,12),(7,30)],[(5,16),(6,26)],
++    [(2,29),(8,23)],[(1,25),(10,27)],[(3,18),(8,24)],[(4,22),(6,20)],
++];
++
++#[inline(always)]
++fn c15_key(q: u32) -> usize {
++    let mut key = 0;
++    for (i,m) in [0x169d,0x09d3,0x1274,0x7fff].iter().enumerate() {
++        key |= ((q & *m).count_ones() as usize & 1) << i;
++    }
++    key
++}
++
++#[inline(never)]
++fn c15_at(base: u64, off: u64) -> Option<u64> {
++    if base & (PAGE_64K-1) != 0 || base >= (22u64<<30) || off >= (22016u64<<20) { return None; }
++    let h = base / PAGE_64K;
++    let (b0, b1) = (h / 11, h % 11);
++    let mut idx = b0*172 + b1*16 + off/PAGE_4K;
++    for (block,_) in C15_BAD[c15_key(b0 as u32)] {
++        if (block as u64) < b1 { idx -= 2; }
++    }
++    let q = idx/172;
++    if q >= 32768 { return None; }
++    let mut page = idx % 172;
++    for (block,y) in C15_BAD[c15_key(q as u32)] {
++        let start = (block as u64)*16;
++        if page < start { break; }
++        if page >= start+14 { page += 2; continue; }
++        let x = (q as u32 * 11 + block as u32) >> 3;
++        let mut u = (y as u32) ^ 26;
++        for (i,m) in [0xd41f,0x77a5,0xcc44].iter().enumerate() {
++            u ^= ((x & *m).count_ones() & 1) << (i+2);
++        }
++        let first = start + (((u & 12)>>2) | ((u & 16)>>1)) as u64;
++        if page >= first { page += 1; }
++        if page >= first+4 { page += 1; }
++        break;
++    }
++    Some((q*176 + page)*PAGE_4K + (off & (PAGE_4K-1)))
++}
++
++// At most ceil(N/172)+1 groups touched by N consecutive logical pages.
++// Physical reservations always include padding and are released in full.
++pub fn c15_reserve(size: u64) -> u64 {
++    let n = size.div_ceil(PAGE_4K);
++    (n + 4*(n.div_ceil(172)+1)).div_ceil(16).saturating_mul(PAGE_64K)
++}
++
++pub fn c15_capacity(physical: u64) -> u64 {
++    (physical/PAGE_4K)*43/44*PAGE_4K
++}
++
++// Allocation/free and scrub use the entire reserved span. Public memory
++// accesses are bounded by the logical size and walk only the healthy pages.
++pub fn c15_object(obj: &Object) -> bool {
++    obj.gpu == 0x100 && obj.size != 0 && matches!(obj.backing,
++        Backing::Video {bytes,scatter_id:0,page:PAGE_4K,..} if obj.size <= (22016u64<<20) && c15_reserve(obj.size)==bytes)
++}
++
+ /// Forward-only cursor over a `0x40` video allocation's physical backing (contiguous or scatter
+ /// chain) for ordered sub-range visits in O(S + Q) total time across `Q` monotonic queries.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct VideoRangeCursor {
++    bank9_filter: bool,
+     offset: u64,
+     bytes: u64,
+     /// `0` when contiguous (`scatter_id == 0`) or after advancing past the final scatter segment.
+@@ -905,7 +972,8 @@
+         };
+         Ok(Self {
+             offset,
+-            bytes,
++            bank9_filter: c15_object(object),
++            bytes: if c15_object(object) {object.size} else {bytes},
+             seg_id: scatter_id,
+             guard: scatter_len,
+             contiguous: scatter_id == 0,
+@@ -926,6 +994,16 @@
+         if req_end > self.bytes {
+             return Err(status::INVALID_BASE);
+         }
++        if self.bank9_filter {
++            let mut off = start_off;
++            while off < req_end {
++                let at = c15_at(self.offset, off).ok_or(status::INVALID_STATE)?;
++                let n = (req_end-off).min(PAGE_4K-(off & (PAGE_4K-1)));
++                visit(off-start_off, at, n)?;
++                off += n;
++            }
++            return Ok(());
++        }
+         if self.contiguous {
+             let phys = self
+                 .offset
+@@ -3339,6 +3417,10 @@
+         else {
+             return None;
+         };
++        if c15_object(object) {
++            if byte_off >= object.size { return None; }
++            return Some((c15_at(offset, byte_off)?, (object.size-byte_off).min(PAGE_4K-(byte_off & (PAGE_4K-1)))));
++        }
+         let rem = bytes.checked_sub(byte_off)?;
+         if rem == 0 {
+             return None;
+--- a/src/nvidia/src/rmapi/node.rs
++++ b/src/nvidia/src/rmapi/node.rs
+@@ -2890,6 +2890,8 @@
+                             .is_none()
+                     {
+                         status::NO_MEMORY
++                    } else if memory::c15_object(&plan.mem) {
++                        return self.map_dma_video_scatter(os, engine, plan, kind, read_only, volatile);
+                     } else if let Backing::Video {
+                         offset,
+                         scatter_id: 0,

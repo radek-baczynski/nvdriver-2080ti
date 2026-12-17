@@ -1,0 +1,25 @@
+Initial free 21436 MiB
+Allocation 21320 MiB: out of memory
+Allocation 21312 MiB: out of memory
+Allocation 21304 MiB: out of memory
+Allocation 21296 MiB: out of memory
+Allocation 21288 MiB: out of memory
+Allocation 21280 MiB: out of memory
+Allocation 21272 MiB: out of memory
+Allocation 21264 MiB: out of memory
+Allocation 21256 MiB: out of memory
+Allocation 21248 MiB: out of memory
+Allocation 21240 MiB: out of memory
+Allocation 21232 MiB: out of memory
+Allocation 21224 MiB: out of memory
+Allocation 21216 MiB: out of memory
+Allocation 21208 MiB: out of memory
+Allocation 21200 MiB: out of memory
+Allocation 21192 MiB: out of memory
+Single allocation 21184 MiB
+GPU pass 0/48
+GPU pass 12/48
+GPU pass 24/48
+GPU pass 36/48
+GPU pass 48/48
+PASS 21184 MiB, 48 GPU comparisons and 5553258496 words checked on CPU

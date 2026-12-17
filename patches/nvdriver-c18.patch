@@ -1,0 +1,62 @@
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -9746,24 +9746,47 @@
+         if small_tu102 && req.flags & (memory::FLAG_FIXED | memory::FLAG_USE_BEGIN_END) == 0
+             && req.size >= 1 << 20
+         {
+-            // Reserve the PR 1367 mailbox at the top of the aperture.
+-            let last = (256u64 << 20) - (512 << 10) - 1;
+-            // CUDA 580 requests a 106.25 MiB context allocation on these boards.
+-            // Keep small user buffers eligible for P2P after CUDA context creation.
+-            // Save low BAR1 for peer-capable buffers by preferring high memory for
+-            // small reservations after the device queues and before the large context buffers.
++            // On these TU102s only the identity-mapped part of BAR1 can be
++            // reached by the other GPU. The final 512 KiB is the P2P mailbox.
++            const BAR_END: u64 = 256 << 20;
++            const PEER_END: u64 = BAR_END - (512 << 10);
++            const SHARED_START: u64 = BAR_END - (48 << 20);
++            let used = self.classes.memory.video_allocated_bytes(gpu_id).ok();
++            // The R580 RM requests observed for cuMemCreate set coherency 1.
++            // Treat it only as a placement hint, never as an access permission.
++            // Once normal allocations exceed the aperture, leave its upper
++            // part for peer-mapped VMM pools. Before that, preserve the
++            // original contiguous space for cudaDeviceEnablePeerAccess.
++            let shared_hint = req.coherency() == 1;
++            let preserve = !shared_hint && used.is_some_and(|n| n >= BAR_END);
++            let low_end = if preserve { SHARED_START } else { PEER_END };
+             let boot_pool = bank9_filter && req.size <= memory::PAGE_2M
+-                && self.classes.memory.video_allocated_bytes(gpu_id).is_ok_and(|v| (32 << 20..96 << 20).contains(&v));
+-            let above = bank9_filter && (boot_pool || !req.size.is_multiple_of(memory::PAGE_2M));
+-            if (req.size > 96 << 20 || above) && region.last >= 256 << 20 {
+-                preferred.base = region.base.max(256 << 20);
+-            } else if region.base <= last {
+-                preferred.last = region.last.min(last);
++                && used.is_some_and(|v| (32 << 20..96 << 20).contains(&v));
++            let above = !shared_hint && bank9_filter
++                && (boot_pool || !req.size.is_multiple_of(memory::PAGE_2M));
++            if (req.size > 96 << 20 || above) && region.last >= BAR_END {
++                preferred.base = region.base.max(BAR_END);
++            } else if region.base < low_end {
++                preferred.last = region.last.min(low_end - 1);
+             }
+         }
+         let mut grant = grant_client_video(
+             &mut self.classes.memory, self.engine, gpu_id, &mut reply, &preferred, turing_plus,
+         );
++        // A failed low placement used to retry against the full heap right
++        // away, consuming both the peer reserve and the mailbox tail.
++        // Try high VRAM first. Keep the unrestricted local fallback below for
++        // memory pressure; UVM still rejects unreachable peer mappings.
++        if preferred.last < region.last && region.last >= 256 << 20
++            && matches!(grant, Err(status::NO_MEMORY) | Err(status::INSUFFICIENT_RESOURCES))
++        {
++            let mut high = region;
++            high.base = region.base.max(256 << 20);
++            if !bank9_filter { copy_block(&mut reply, &params[..memory::PARAMS]); }
++            grant = grant_client_video(
++                &mut self.classes.memory, self.engine, gpu_id, &mut reply, &high, turing_plus,
++            );
++        }
+         if preferred != region
+             && matches!(grant, Err(status::NO_MEMORY) | Err(status::INSUFFICIENT_RESOURCES))
+         {
